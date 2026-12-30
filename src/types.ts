@@ -1,3 +1,5 @@
+import type { BaseEntry, EntryMatch } from '../shared/catalog'
+
 export type Category = {
   id: string
   name: string
@@ -5,25 +7,6 @@ export type Category = {
   count: number
   tone: string
   note: string
-}
-
-export type Herb = {
-  id: string
-  name: string
-  pinyin: string
-  latin: string
-  category: string
-  subcategory: string
-  part: string
-  nature: string
-  flavor: string
-  origin: string
-  summary: string
-  classic: string
-  tags: string[]
-  image: string
-  imageSource: string
-  imageLicense: string
 }
 
 export type Stats = {
@@ -52,17 +35,22 @@ export type CatalogMedia = {
   generatedBy?: unknown
 }
 
-export type CatalogEntry = {
-  id: string
-  name: string
-  traditionalName: string
-  category: string
-  chapter: string
-  chapterOrder: number
-  sourceUrl: string
-  sourceAnchor: string
+export type CatalogEntry = BaseEntry & {
   media: CatalogMedia
-  summary?: string
+  aliases: string[]
+  /** 搜索时说明命中在哪里，如别名、主治 */
+  match?: EntryMatch
+}
+
+export type CatalogMeta = {
+  total: number
+  page: number
+  limit: number
+  pages: number
+  /** 不限部类时的命中总数 */
+  all: number
+  counts: Record<string, number>
+  chapters: Array<{ id: string; label: string; count: number }>
 }
 
 export type CatalogDetailSection = {
@@ -76,7 +64,11 @@ export type CatalogDetail = CatalogEntry & {
   sections: CatalogDetailSection[]
   summary?: string
   retrievedAt: string
+  prev?: EntryBrief
+  next?: EntryBrief
 }
+
+export type EntryBrief = { id: string; name: string }
 
 export type CatalogStats = {
   total: number

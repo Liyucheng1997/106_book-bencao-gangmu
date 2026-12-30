@@ -5,6 +5,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { categories, herbs } from './data.js'
+import { buildSearchIndex, neighborsOf, queryCatalog, type BaseEntry } from '../shared/catalog.js'
 
 const app = express()
 const port = Number(process.env.API_PORT || 8791)
@@ -47,16 +48,7 @@ app.get('/api/herbs/:id', (req, res) => {
   return res.json({ data: herb })
 })
 
-type CatalogEntry = {
-  id: string
-  name: string
-  traditionalName: string
-  category: string
-  chapter: string
-  chapterOrder: number
-  sourceUrl: string
-  sourceAnchor: string
-}
+type CatalogEntry = BaseEntry
 
 type MediaEntry = {
   entryId: string
@@ -173,20 +165,6 @@ const applyProgressEvent = (event: Record<string, any>) => {
   }
 }
 
-const categoryOrder = ['water', 'fire', 'earth', 'metal-stone', 'herb', 'grain', 'vegetable', 'fruit', 'wood', 'utensil', 'insect', 'scale', 'shell', 'bird', 'beast', 'human']
-const chineseChapterNumbers = ['一', '二', '三', '四', '五', '六', '七', '八', '九', '十']
-const chapterOrder = (chapter: string) => {
-  const number = chineseChapterNumbers.findIndex((value) => chapter.endsWith(`之${value}`))
-  if (number >= 0) return number + 1
-  if (chapter === '雜草' || chapter === '杂草') return 99
-  return 0
-}
-
-const sortOriginal = (a: CatalogEntry, b: CatalogEntry) =>
-  categoryOrder.indexOf(a.category) - categoryOrder.indexOf(b.category)
-  || chapterOrder(a.chapter) - chapterOrder(b.chapter)
-  || a.chapterOrder - b.chapterOrder
-
 const detailCache = new Map<string, { sections: Array<{ title: string; kind: string; content: string }>; sourceUrl: string; retrievedAt: string }>()
 
 // 本地正文（含 DeepSeek 译文/简介），带 mtime 缓存，脚本更新后自动生效。
@@ -194,12 +172,14 @@ type LocalSection = { kind: string; title: string; original: string; translation
 type LocalDetail = { id: string; name: string; sourceUrl: string; retrievedAt: string; summary?: string; sections: LocalSection[] }
 let detailsStore: Record<string, LocalDetail> = {}
 let detailsMtime = -1
+let searchIndex = buildSearchIndex({})
 const loadDetailsStore = () => {
   try {
     const stat = statSync('data/catalog-details.json')
     if (stat.mtimeMs !== detailsMtime) {
       detailsStore = JSON.parse(readFileSync('data/catalog-details.json', 'utf8'))
       detailsMtime = stat.mtimeMs
+      searchIndex = buildSearchIndex(detailsStore)
     }
   } catch {
     // 本地正文尚未生成，走实时抓取回退。
@@ -300,34 +280,21 @@ const fetchCatalogDetail = async (entry: CatalogEntry) => {
 
 app.get('/api/catalog', (req, res) => {
   const catalog = readJson<CatalogEntry[]>('data/catalog.json', [])
-  const sort = String(req.query.sort || 'original')
-  catalog.sort(sort === 'name'
-    ? (a, b) => Number(!/[\p{Script=Han}]/u.test(a.name)) - Number(!/[\p{Script=Han}]/u.test(b.name))
-      || a.name.localeCompare(b.name, 'zh-CN-u-co-pinyin') || sortOriginal(a, b)
-    : sortOriginal)
   const media = readJson<MediaEntry[]>('data/media-manifest.json', [])
   const mediaById = new Map(media.map((item) => [item.entryId, item]))
-  const query = String(req.query.q || '').trim().toLowerCase()
-  const category = String(req.query.category || '').trim()
-  const mediaStatus = String(req.query.media || 'all').trim()
-  const page = Math.max(1, Number(req.query.page || 1))
-  const limit = Math.min(60, Math.max(1, Number(req.query.limit || 24)))
-
-  const filtered = catalog.filter((entry) => {
-    const match = mediaById.get(entry.id)
-    const status = match?.status || 'pending'
-    return (!query || `${entry.name} ${entry.traditionalName} ${entry.chapter}`.toLowerCase().includes(query))
-      && (!category || category === 'all' || entry.category === category)
-      && (mediaStatus === 'all' || status === mediaStatus)
+  loadDetailsStore()
+  const text = (key: string) => String(req.query[key] || '')
+  const { data, meta } = queryCatalog(
+    { catalog, ...searchIndex, mediaStatus: (id) => mediaById.get(id)?.status || 'pending' },
+    {
+      q: text('q'), category: text('category'), chapter: text('chapter'), sort: text('sort'), media: text('media'),
+      page: Number(req.query.page || 1), limit: Number(req.query.limit || 24),
+    },
+  )
+  res.json({
+    data: data.map((entry) => ({ ...entry, media: mediaById.get(entry.id) || { status: 'pending', confidence: 'none' } })),
+    meta,
   })
-  const start = (page - 1) * limit
-  const details = loadDetailsStore()
-  const data = filtered.slice(start, start + limit).map((entry) => ({
-    ...entry,
-    media: mediaById.get(entry.id) || { status: 'pending', confidence: 'none' },
-    summary: details[entry.id]?.summary,
-  }))
-  res.json({ data, meta: { total: filtered.length, page, limit, pages: Math.ceil(filtered.length / limit) } })
 })
 
 app.get('/api/catalog/stats', (_req, res) => {
@@ -458,12 +425,13 @@ app.get('/api/catalog/:id', async (req, res) => {
   if (!entry) return res.status(404).json({ error: '未找到该本草条目' })
   const mediaEntry = media.find((item) => item.entryId === entry.id) || { status: 'pending', confidence: 'none' }
   const local = loadDetailsStore()[entry.id]
+  const extra = { media: mediaEntry, aliases: searchIndex.aliases[entry.id] || [], ...neighborsOf(catalog, entry.id) }
   if (local && Array.isArray(local.sections) && local.sections.length) {
-    return res.json({ data: { ...entry, media: mediaEntry, sections: local.sections, summary: local.summary, sourceUrl: local.sourceUrl, retrievedAt: local.retrievedAt } })
+    return res.json({ data: { ...entry, ...extra, sections: local.sections, summary: local.summary, sourceUrl: local.sourceUrl, retrievedAt: local.retrievedAt } })
   }
   try {
     const detail = await fetchCatalogDetail(entry)
-    return res.json({ data: { ...entry, media: mediaEntry, sections: toCanonicalSections(detail.sections), sourceUrl: detail.sourceUrl, retrievedAt: detail.retrievedAt } })
+    return res.json({ data: { ...entry, ...extra, sections: toCanonicalSections(detail.sections), sourceUrl: detail.sourceUrl, retrievedAt: detail.retrievedAt } })
   } catch (error) {
     return res.status(502).json({ error: '原典内容暂时无法载入', detail: String(error), sourceUrl: `${entry.sourceUrl}#${entry.sourceAnchor}` })
   }
